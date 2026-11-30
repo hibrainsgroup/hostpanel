@@ -1,0 +1,288 @@
+name: Publish Hibrains Host images to GHCR
+
+# Release flow:
+# - Release tag must point to a commit on develop with a successful CI run.
+# - Build each component for amd64 and arm64 on native runners.
+# - Assemble versioned multi-platform images.
+# - Promote stable only after all three versioned images exist.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish, without the leading v (for example 1.2.3)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-ghcr-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify release commit and CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: true
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require commit to be on develop and pass CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -eu
+          git fetch --no-tags origin develop
+          if ! git merge-base --is-ancestor "$COMMIT" FETCH_HEAD; then
+            echo "Commit $COMMIT is not an ancestor of develop; refusing to publish." >&2
+            exit 1
+          fi
+          passed="$(gh api "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${COMMIT}&per_page=100" --jq '.workflow_runs | map(select(.conclusion == "success")) | length')"
+          if [ "$passed" -lt 1 ]; then
+            echo "No successful CI run was found for $COMMIT; refusing to publish." >&2
+            exit 1
+          fi
+          echo "Release commit is on develop and has a successful CI run."
+
+  prepare:
+    name: Resolve release version
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Validate version and licence
+        id: release
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if [ "$REF_TYPE" = "tag" ]; then
+            version="${REF_NAME#v}"
+          else
+            version="${INPUT_VERSION#v}"
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Version '$version' must be MAJOR.MINOR.PATCH." >&2
+            exit 1
+          fi
+          if ! grep -q "GNU AFFERO GENERAL PUBLIC LICENSE" LICENSE; then
+            echo "Expected AGPL licence text was not found in LICENSE." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.name }} (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [api, client, admin]
+        platform: [linux/amd64, linux/arm64]
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+          - name: api
+            dockerfile: backend/Dockerfile
+            context: backend
+            target: prod
+            build_args: |
+              AUTH_MODE=local
+              VERSION=${{ needs.prepare.outputs.version }}
+          - name: client
+            dockerfile: client/Dockerfile
+            context: client
+            target: prod
+            build_args: NUXT_PUBLIC_PORTAL_CHAT_BASE_URL=${{ vars.NUXT_PUBLIC_PORTAL_CHAT_BASE_URL }}
+          - name: admin
+            dockerfile: admin/Dockerfile
+            context: .
+            target: prod
+            build_args: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          build-args: ${{ matrix.build_args }}
+          platforms: ${{ matrix.platform }}
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.title=Hibrains Host ${{ matrix.name }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=ghcr.io/hibrainsgroup/hostpanel-${{ matrix.name }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.name }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.name }}-${{ matrix.arch }},mode=max
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -eu
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.name }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-version:
+    name: Publish versioned ${{ matrix.name }} image
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [api, client, admin]
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download platform digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-${{ matrix.name }}-*
+          merge-multiple: true
+
+      - name: Assemble multi-platform version image
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ghcr.io/hibrainsgroup/hostpanel-${{ matrix.name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          args=()
+          for digest_file in *; do
+            [ -f "$digest_file" ] || continue
+            args+=("$IMAGE@sha256:$digest_file")
+          done
+          if [ "${#args[@]}" -ne 2 ]; then
+            echo "Expected exactly two platform digests; found ${#args[@]}." >&2
+            exit 1
+          fi
+          if docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+            echo "Refusing to overwrite existing release tag $IMAGE:$VERSION." >&2
+            exit 1
+          fi
+          docker buildx imagetools create --tag "$IMAGE:$VERSION" "${args[@]}"
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
+
+  promote-stable:
+    name: Promote all images to stable
+    needs: [prepare, publish-version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify all versioned images exist
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -eu
+          for component in api client admin; do
+            image="ghcr.io/hibrainsgroup/hostpanel-$component"
+            docker buildx imagetools inspect "$image:$VERSION" >/dev/null
+          done
+
+      - name: Promote stable tags
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -eu
+          for component in api client admin; do
+            image="ghcr.io/hibrainsgroup/hostpanel-$component"
+            docker buildx imagetools create --tag "$image:stable" "$image:$VERSION"
+            docker buildx imagetools inspect "$image:stable" >/dev/null
+          done
+
+      - name: Record release references
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          {
+            echo "Release: $VERSION"
+            echo "Source commit: $COMMIT"
+            echo "Images:"
+            for component in api client admin; do
+              echo "- ghcr.io/hibrainsgroup/hostpanel-$component:$VERSION"
+              echo "- ghcr.io/hibrainsgroup/hostpanel-$component:stable"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
